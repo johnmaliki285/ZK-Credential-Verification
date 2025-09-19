@@ -1,0 +1,369 @@
+(define-constant CONTRACT_OWNER tx-sender)
+(define-constant ERR_UNAUTHORIZED (err u401))
+(define-constant ERR_NOT_FOUND (err u404))
+(define-constant ERR_ALREADY_EXISTS (err u409))
+(define-constant ERR_INVALID_CREDENTIAL (err u400))
+(define-constant ERR_EXPIRED_CREDENTIAL (err u410))
+(define-constant ERR_INVALID_PROOF (err u422))
+
+(define-map credential-issuers
+  { issuer: principal }
+  {
+    name: (string-ascii 64),
+    is-active: bool,
+    issued-at: uint
+  }
+)
+
+(define-map credentials
+  { credential-id: (buff 32) }
+  {
+    issuer: principal,
+    subject-hash: (buff 32),
+    age-proof-hash: (buff 32),
+    eligibility-level: uint,
+    expires-at: uint,
+    issued-at: uint,
+    is-revoked: bool
+  }
+)
+
+(define-map age-proofs
+  { proof-id: (buff 32) }
+  {
+    credential-id: (buff 32),
+    min-age: uint,
+    proof-hash: (buff 32),
+    verified-at: uint,
+    is-valid: bool
+  }
+)
+
+(define-map eligibility-proofs
+  { proof-id: (buff 32) }
+  {
+    credential-id: (buff 32),
+    required-level: uint,
+    proof-hash: (buff 32),
+    verified-at: uint,
+    is-valid: bool
+  }
+)
+
+(define-map verification-requests
+  { request-id: (buff 32) }
+  {
+    requester: principal,
+    credential-id: (buff 32),
+    verification-type: (string-ascii 32),
+    threshold: uint,
+    status: (string-ascii 16),
+    created-at: uint,
+    verified-at: (optional uint)
+  }
+)
+
+(define-data-var next-credential-nonce uint u0)
+(define-data-var next-proof-nonce uint u0)
+(define-data-var next-request-nonce uint u0)
+
+(define-read-only (get-credential-issuer (issuer principal))
+  (map-get? credential-issuers { issuer: issuer })
+)
+
+(define-read-only (get-credential (credential-id (buff 32)))
+  (map-get? credentials { credential-id: credential-id })
+)
+
+(define-read-only (get-age-proof (proof-id (buff 32)))
+  (map-get? age-proofs { proof-id: proof-id })
+)
+
+(define-read-only (get-eligibility-proof (proof-id (buff 32)))
+  (map-get? eligibility-proofs { proof-id: proof-id })
+)
+
+(define-read-only (get-verification-request (request-id (buff 32)))
+  (map-get? verification-requests { request-id: request-id })
+)
+
+(define-read-only (is-valid-issuer (issuer principal))
+  (match (map-get? credential-issuers { issuer: issuer })
+    issuer-data (get is-active issuer-data)
+    false
+  )
+)
+
+(define-read-only (is-credential-expired (credential-id (buff 32)))
+  (match (map-get? credentials { credential-id: credential-id })
+    credential-data
+    (> stacks-block-height (get expires-at credential-data))
+    true
+  )
+)
+
+(define-read-only (generate-credential-id (subject-hash (buff 32)) (nonce uint))
+  (sha256 (concat subject-hash (unwrap-panic (to-consensus-buff? nonce))))
+)
+
+(define-read-only (generate-proof-id (credential-id (buff 32)) (nonce uint))
+  (sha256 (concat credential-id (unwrap-panic (to-consensus-buff? nonce))))
+)
+
+(define-read-only (generate-request-id (requester principal) (nonce uint))
+  (sha256 (concat (unwrap-panic (to-consensus-buff? requester)) (unwrap-panic (to-consensus-buff? nonce))))
+)
+
+(define-public (register-issuer (name (string-ascii 64)))
+  (let ((issuer tx-sender))
+    (asserts! (is-none (map-get? credential-issuers { issuer: issuer })) ERR_ALREADY_EXISTS)
+    (map-set credential-issuers
+      { issuer: issuer }
+      {
+        name: name,
+        is-active: true,
+        issued-at: stacks-block-height
+      }
+    )
+    (ok issuer)
+  )
+)
+
+(define-public (deactivate-issuer (issuer principal))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (match (map-get? credential-issuers { issuer: issuer })
+      issuer-data
+      (begin
+        (map-set credential-issuers
+          { issuer: issuer }
+          (merge issuer-data { is-active: false })
+        )
+        (ok true)
+      )
+      ERR_NOT_FOUND
+    )
+  )
+)
+
+(define-public (issue-credential 
+  (subject-hash (buff 32))
+  (age-proof-hash (buff 32))
+  (eligibility-level uint)
+  (validity-period uint))
+  (let (
+    (issuer tx-sender)
+    (current-nonce (var-get next-credential-nonce))
+    (credential-id (generate-credential-id subject-hash current-nonce))
+  )
+    (asserts! (is-valid-issuer issuer) ERR_UNAUTHORIZED)
+    (asserts! (is-none (map-get? credentials { credential-id: credential-id })) ERR_ALREADY_EXISTS)
+    (map-set credentials
+      { credential-id: credential-id }
+      {
+        issuer: issuer,
+        subject-hash: subject-hash,
+        age-proof-hash: age-proof-hash,
+        eligibility-level: eligibility-level,
+        expires-at: (+ stacks-block-height validity-period),
+        issued-at: stacks-block-height,
+        is-revoked: false
+      }
+    )
+    (var-set next-credential-nonce (+ current-nonce u1))
+    (ok credential-id)
+  )
+)
+
+(define-public (revoke-credential (credential-id (buff 32)))
+  (match (map-get? credentials { credential-id: credential-id })
+    credential-data
+    (begin
+      (asserts! (is-eq tx-sender (get issuer credential-data)) ERR_UNAUTHORIZED)
+      (map-set credentials
+        { credential-id: credential-id }
+        (merge credential-data { is-revoked: true })
+      )
+      (ok true)
+    )
+    ERR_NOT_FOUND
+  )
+)
+
+(define-public (create-age-proof 
+  (credential-id (buff 32))
+  (min-age uint)
+  (proof-hash (buff 32)))
+  (let (
+    (current-nonce (var-get next-proof-nonce))
+    (proof-id (generate-proof-id credential-id current-nonce))
+  )
+    (match (map-get? credentials { credential-id: credential-id })
+      credential-data
+      (begin
+        (asserts! (not (get is-revoked credential-data)) ERR_INVALID_CREDENTIAL)
+        (asserts! (not (is-credential-expired credential-id)) ERR_EXPIRED_CREDENTIAL)
+        (asserts! (is-eq (sha256 proof-hash) (get age-proof-hash credential-data)) ERR_INVALID_PROOF)
+        (map-set age-proofs
+          { proof-id: proof-id }
+          {
+            credential-id: credential-id,
+            min-age: min-age,
+            proof-hash: proof-hash,
+            verified-at: stacks-block-height,
+            is-valid: true
+          }
+        )
+        (var-set next-proof-nonce (+ current-nonce u1))
+        (ok proof-id)
+      )
+      ERR_NOT_FOUND
+    )
+  )
+)
+
+(define-public (create-eligibility-proof 
+  (credential-id (buff 32))
+  (required-level uint)
+  (proof-hash (buff 32)))
+  (let (
+    (current-nonce (var-get next-proof-nonce))
+    (proof-id (generate-proof-id credential-id current-nonce))
+  )
+    (match (map-get? credentials { credential-id: credential-id })
+      credential-data
+      (begin
+        (asserts! (not (get is-revoked credential-data)) ERR_INVALID_CREDENTIAL)
+        (asserts! (not (is-credential-expired credential-id)) ERR_EXPIRED_CREDENTIAL)
+        (asserts! (>= (get eligibility-level credential-data) required-level) ERR_INVALID_PROOF)
+        (map-set eligibility-proofs
+          { proof-id: proof-id }
+          {
+            credential-id: credential-id,
+            required-level: required-level,
+            proof-hash: proof-hash,
+            verified-at: stacks-block-height,
+            is-valid: true
+          }
+        )
+        (var-set next-proof-nonce (+ current-nonce u1))
+        (ok proof-id)
+      )
+      ERR_NOT_FOUND
+    )
+  )
+)
+
+(define-public (verify-age-proof 
+  (proof-id (buff 32))
+  (min-age uint))
+  (match (map-get? age-proofs { proof-id: proof-id })
+    proof-data
+    (let ((credential-id (get credential-id proof-data)))
+      (match (map-get? credentials { credential-id: credential-id })
+        credential-data
+        (begin
+          (asserts! (not (get is-revoked credential-data)) ERR_INVALID_CREDENTIAL)
+          (asserts! (not (is-credential-expired credential-id)) ERR_EXPIRED_CREDENTIAL)
+          (asserts! (get is-valid proof-data) ERR_INVALID_PROOF)
+          (asserts! (>= (get min-age proof-data) min-age) ERR_INVALID_PROOF)
+          (ok true)
+        )
+        ERR_NOT_FOUND
+      )
+    )
+    ERR_NOT_FOUND
+  )
+)
+
+(define-public (verify-eligibility-proof 
+  (proof-id (buff 32))
+  (required-level uint))
+  (match (map-get? eligibility-proofs { proof-id: proof-id })
+    proof-data
+    (let ((credential-id (get credential-id proof-data)))
+      (match (map-get? credentials { credential-id: credential-id })
+        credential-data
+        (begin
+          (asserts! (not (get is-revoked credential-data)) ERR_INVALID_CREDENTIAL)
+          (asserts! (not (is-credential-expired credential-id)) ERR_EXPIRED_CREDENTIAL)
+          (asserts! (get is-valid proof-data) ERR_INVALID_PROOF)
+          (asserts! (>= (get required-level proof-data) required-level) ERR_INVALID_PROOF)
+          (ok true)
+        )
+        ERR_NOT_FOUND
+      )
+    )
+    ERR_NOT_FOUND
+  )
+)
+
+(define-public (request-verification 
+  (credential-id (buff 32))
+  (verification-type (string-ascii 32))
+  (threshold uint))
+  (let (
+    (requester tx-sender)
+    (current-nonce (var-get next-request-nonce))
+    (request-id (generate-request-id requester current-nonce))
+  )
+    (asserts! (is-some (map-get? credentials { credential-id: credential-id })) ERR_NOT_FOUND)
+    (map-set verification-requests
+      { request-id: request-id }
+      {
+        requester: requester,
+        credential-id: credential-id,
+        verification-type: verification-type,
+        threshold: threshold,
+        status: "pending",
+        created-at: stacks-block-height,
+        verified-at: none
+      }
+    )
+    (var-set next-request-nonce (+ current-nonce u1))
+    (ok request-id)
+  )
+)
+
+(define-public (fulfill-verification-request 
+  (request-id (buff 32))
+  (proof-id (buff 32)))
+  (match (map-get? verification-requests { request-id: request-id })
+    request-data
+    (let ((verification-type (get verification-type request-data))
+          (threshold (get threshold request-data)))
+      (if (is-eq verification-type "age")
+        (if (is-ok (verify-age-proof proof-id threshold))
+          (begin
+            (map-set verification-requests
+              { request-id: request-id }
+              (merge request-data { 
+                status: "verified",
+                verified-at: (some stacks-block-height)
+              })
+            )
+            (ok true)
+          )
+          (verify-age-proof proof-id threshold)
+        )
+        (if (is-eq verification-type "eligibility")
+          (if (is-ok (verify-eligibility-proof proof-id threshold))
+            (begin
+              (map-set verification-requests
+                { request-id: request-id }
+                (merge request-data { 
+                  status: "verified",
+                  verified-at: (some stacks-block-height)
+                })
+              )
+              (ok true)
+            )
+            (verify-eligibility-proof proof-id threshold)
+          )
+          ERR_INVALID_CREDENTIAL
+        )
+      )
+    )
+    ERR_NOT_FOUND
+  )
+)
