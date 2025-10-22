@@ -5,6 +5,8 @@
 (define-constant ERR_INVALID_CREDENTIAL (err u400))
 (define-constant ERR_EXPIRED_CREDENTIAL (err u410))
 (define-constant ERR_INVALID_PROOF (err u422))
+(define-constant ERR_DELEGATION_EXPIRED (err u411))
+(define-constant ERR_DELEGATION_REVOKED (err u412))
 
 (define-map credential-issuers
   { issuer: principal }
@@ -63,9 +65,22 @@
   }
 )
 
+(define-map credential-delegations
+  { delegation-id: (buff 32) }
+  {
+    credential-owner: principal,
+    delegated-to: principal,
+    credential-id: (buff 32),
+    expires-at: uint,
+    is-revoked: bool,
+    created-at: uint
+  }
+)
+
 (define-data-var next-credential-nonce uint u0)
 (define-data-var next-proof-nonce uint u0)
 (define-data-var next-request-nonce uint u0)
+(define-data-var next-delegation-nonce uint u0)
 
 (define-read-only (get-credential-issuer (issuer principal))
   (map-get? credential-issuers { issuer: issuer })
@@ -85,6 +100,25 @@
 
 (define-read-only (get-verification-request (request-id (buff 32)))
   (map-get? verification-requests { request-id: request-id })
+)
+
+(define-read-only (get-delegation (delegation-id (buff 32)))
+  (map-get? credential-delegations { delegation-id: delegation-id })
+)
+
+(define-read-only (generate-delegation-id (owner principal) (delegated-to principal) (nonce uint))
+  (sha256 (concat (unwrap-panic (to-consensus-buff? owner)) (concat (unwrap-panic (to-consensus-buff? delegated-to)) (unwrap-panic (to-consensus-buff? nonce)))))
+)
+
+(define-read-only (is-delegation-valid (delegation-id (buff 32)))
+  (match (map-get? credential-delegations { delegation-id: delegation-id })
+    delegation-data
+    (and
+      (not (get is-revoked delegation-data))
+      (< stacks-block-height (get expires-at delegation-data))
+    )
+    false
+  )
 )
 
 (define-read-only (is-valid-issuer (issuer principal))
@@ -325,7 +359,7 @@
   )
 )
 
-(define-public (fulfill-verification-request 
+(define-public (fulfill-verification-request
   (request-id (buff 32))
   (proof-id (buff 32)))
   (match (map-get? verification-requests { request-id: request-id })
@@ -337,7 +371,7 @@
           (begin
             (map-set verification-requests
               { request-id: request-id }
-              (merge request-data { 
+              (merge request-data {
                 status: "verified",
                 verified-at: (some stacks-block-height)
               })
@@ -351,7 +385,7 @@
             (begin
               (map-set verification-requests
                 { request-id: request-id }
-                (merge request-data { 
+                (merge request-data {
                   status: "verified",
                   verified-at: (some stacks-block-height)
                 })
@@ -365,5 +399,70 @@
       )
     )
     ERR_NOT_FOUND
+  )
+)
+
+(define-public (delegate-credential
+  (credential-id (buff 32))
+  (delegated-to principal)
+  (delegation-period uint))
+  (let (
+    (owner tx-sender)
+    (current-nonce (var-get next-delegation-nonce))
+    (delegation-id (generate-delegation-id owner delegated-to current-nonce))
+  )
+    (asserts! (is-some (map-get? credentials { credential-id: credential-id })) ERR_NOT_FOUND)
+    (map-set credential-delegations
+      { delegation-id: delegation-id }
+      {
+        credential-owner: owner,
+        delegated-to: delegated-to,
+        credential-id: credential-id,
+        expires-at: (+ stacks-block-height delegation-period),
+        is-revoked: false,
+        created-at: stacks-block-height
+      }
+    )
+    (var-set next-delegation-nonce (+ current-nonce u1))
+    (ok delegation-id)
+  )
+)
+
+(define-public (revoke-delegation (delegation-id (buff 32)))
+  (match (map-get? credential-delegations { delegation-id: delegation-id })
+    delegation-data
+    (begin
+      (asserts! (is-eq tx-sender (get credential-owner delegation-data)) ERR_UNAUTHORIZED)
+      (map-set credential-delegations
+        { delegation-id: delegation-id }
+        (merge delegation-data { is-revoked: true })
+      )
+      (ok true)
+    )
+    ERR_NOT_FOUND
+  )
+)
+
+(define-public (verify-with-delegation
+  (delegation-id (buff 32))
+  (proof-id (buff 32))
+  (verification-type (string-ascii 32))
+  (threshold uint))
+  (begin
+    (asserts! (is-delegation-valid delegation-id) ERR_DELEGATION_EXPIRED)
+    (match (map-get? credential-delegations { delegation-id: delegation-id })
+      delegation-data
+      (begin
+        (asserts! (is-eq tx-sender (get delegated-to delegation-data)) ERR_UNAUTHORIZED)
+        (if (is-eq verification-type "age")
+          (verify-age-proof proof-id threshold)
+          (if (is-eq verification-type "eligibility")
+            (verify-eligibility-proof proof-id threshold)
+            ERR_INVALID_CREDENTIAL
+          )
+        )
+      )
+      ERR_NOT_FOUND
+    )
   )
 )
