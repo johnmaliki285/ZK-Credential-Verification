@@ -82,6 +82,16 @@
 (define-data-var next-request-nonce uint u0)
 (define-data-var next-delegation-nonce uint u0)
 
+(define-map credential-stats
+  { credential-id: (buff 32) }
+  {
+    verification-count: uint,
+    last-verified-at: (optional uint)
+  }
+)
+
+(define-data-var total-verification-count uint u0)
+
 (define-read-only (get-credential-issuer (issuer principal))
   (map-get? credential-issuers { issuer: issuer })
 )
@@ -301,6 +311,24 @@
           (asserts! (not (is-credential-expired credential-id)) ERR_EXPIRED_CREDENTIAL)
           (asserts! (get is-valid proof-data) ERR_INVALID_PROOF)
           (asserts! (>= (get min-age proof-data) min-age) ERR_INVALID_PROOF)
+          (match (map-get? credential-stats { credential-id: credential-id })
+            stats-data
+            (map-set credential-stats
+              { credential-id: credential-id }
+              (merge stats-data {
+                verification-count: (+ (get verification-count stats-data) u1),
+                last-verified-at: (some stacks-block-height)
+              })
+            )
+            (map-set credential-stats
+              { credential-id: credential-id }
+              {
+                verification-count: u1,
+                last-verified-at: (some stacks-block-height)
+              }
+            )
+          )
+          (var-set total-verification-count (+ (var-get total-verification-count) u1))
           (ok true)
         )
         ERR_NOT_FOUND
@@ -323,12 +351,46 @@
           (asserts! (not (is-credential-expired credential-id)) ERR_EXPIRED_CREDENTIAL)
           (asserts! (get is-valid proof-data) ERR_INVALID_PROOF)
           (asserts! (>= (get required-level proof-data) required-level) ERR_INVALID_PROOF)
+          (match (map-get? credential-stats { credential-id: credential-id })
+            stats-data
+            (map-set credential-stats
+              { credential-id: credential-id }
+              (merge stats-data {
+                verification-count: (+ (get verification-count stats-data) u1),
+                last-verified-at: (some stacks-block-height)
+              })
+            )
+            (map-set credential-stats
+              { credential-id: credential-id }
+              {
+                verification-count: u1,
+                last-verified-at: (some stacks-block-height)
+              }
+            )
+          )
+          (var-set total-verification-count (+ (var-get total-verification-count) u1))
           (ok true)
         )
         ERR_NOT_FOUND
       )
     )
     ERR_NOT_FOUND
+  )
+)
+
+(define-read-only (get-credential-stats (credential-id (buff 32)))
+  (map-get? credential-stats { credential-id: credential-id })
+)
+
+(define-read-only (get-total-verification-count)
+  (var-get total-verification-count)
+)
+
+(define-public (reset-credential-stats (credential-id (buff 32)))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (map-delete credential-stats { credential-id: credential-id })
+    (ok true)
   )
 )
 
