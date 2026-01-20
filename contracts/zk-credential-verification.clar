@@ -7,6 +7,7 @@
 (define-constant ERR_INVALID_PROOF (err u422))
 (define-constant ERR_DELEGATION_EXPIRED (err u411))
 (define-constant ERR_DELEGATION_REVOKED (err u412))
+(define-constant ERR_CREDENTIAL_SUSPENDED (err u413))
 
 (define-map credential-issuers
   { issuer: principal }
@@ -77,6 +78,14 @@
   }
 )
 
+(define-map suspended-credentials
+  { credential-id: (buff 32) }
+  {
+    suspended-at: uint,
+    reason: (string-ascii 64)
+  }
+)
+
 (define-data-var next-credential-nonce uint u0)
 (define-data-var next-proof-nonce uint u0)
 (define-data-var next-request-nonce uint u0)
@@ -136,6 +145,10 @@
     issuer-data (get is-active issuer-data)
     false
   )
+)
+
+(define-read-only (is-credential-suspended (credential-id (buff 32)))
+  (is-some (map-get? suspended-credentials { credential-id: credential-id }))
 )
 
 (define-read-only (is-credential-expired (credential-id (buff 32)))
@@ -219,6 +232,40 @@
   )
 )
 
+(define-public (suspend-credential (credential-id (buff 32)) (reason (string-ascii 64)))
+  (match (map-get? credentials { credential-id: credential-id })
+    credential-data
+    (begin
+      (asserts! (is-eq tx-sender (get issuer credential-data)) ERR_UNAUTHORIZED)
+      (asserts! (not (get is-revoked credential-data)) ERR_INVALID_CREDENTIAL)
+      (map-set suspended-credentials
+        { credential-id: credential-id }
+        { suspended-at: stacks-block-height, reason: reason }
+      )
+      (ok true)
+    )
+    ERR_NOT_FOUND
+  )
+)
+
+(define-public (resume-credential (credential-id (buff 32)))
+  (match (map-get? credentials { credential-id: credential-id })
+    credential-data
+    (begin
+      (asserts! (is-eq tx-sender (get issuer credential-data)) ERR_UNAUTHORIZED)
+      (match (map-get? suspended-credentials { credential-id: credential-id })
+        suspended-data
+        (begin
+          (map-delete suspended-credentials { credential-id: credential-id })
+          (ok true)
+        )
+        ERR_NOT_FOUND
+      )
+    )
+    ERR_NOT_FOUND
+  )
+)
+
 (define-public (revoke-credential (credential-id (buff 32)))
   (match (map-get? credentials { credential-id: credential-id })
     credential-data
@@ -247,6 +294,7 @@
       (begin
         (asserts! (not (get is-revoked credential-data)) ERR_INVALID_CREDENTIAL)
         (asserts! (not (is-credential-expired credential-id)) ERR_EXPIRED_CREDENTIAL)
+        (asserts! (not (is-credential-suspended credential-id)) ERR_CREDENTIAL_SUSPENDED)
         (asserts! (is-eq (sha256 proof-hash) (get age-proof-hash credential-data)) ERR_INVALID_PROOF)
         (map-set age-proofs
           { proof-id: proof-id }
@@ -279,6 +327,7 @@
       (begin
         (asserts! (not (get is-revoked credential-data)) ERR_INVALID_CREDENTIAL)
         (asserts! (not (is-credential-expired credential-id)) ERR_EXPIRED_CREDENTIAL)
+        (asserts! (not (is-credential-suspended credential-id)) ERR_CREDENTIAL_SUSPENDED)
         (asserts! (>= (get eligibility-level credential-data) required-level) ERR_INVALID_PROOF)
         (map-set eligibility-proofs
           { proof-id: proof-id }
@@ -309,6 +358,7 @@
         (begin
           (asserts! (not (get is-revoked credential-data)) ERR_INVALID_CREDENTIAL)
           (asserts! (not (is-credential-expired credential-id)) ERR_EXPIRED_CREDENTIAL)
+          (asserts! (not (is-credential-suspended credential-id)) ERR_CREDENTIAL_SUSPENDED)
           (asserts! (get is-valid proof-data) ERR_INVALID_PROOF)
           (asserts! (>= (get min-age proof-data) min-age) ERR_INVALID_PROOF)
           (match (map-get? credential-stats { credential-id: credential-id })
@@ -349,6 +399,7 @@
         (begin
           (asserts! (not (get is-revoked credential-data)) ERR_INVALID_CREDENTIAL)
           (asserts! (not (is-credential-expired credential-id)) ERR_EXPIRED_CREDENTIAL)
+          (asserts! (not (is-credential-suspended credential-id)) ERR_CREDENTIAL_SUSPENDED)
           (asserts! (get is-valid proof-data) ERR_INVALID_PROOF)
           (asserts! (>= (get required-level proof-data) required-level) ERR_INVALID_PROOF)
           (match (map-get? credential-stats { credential-id: credential-id })
