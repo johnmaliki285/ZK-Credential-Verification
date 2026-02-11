@@ -281,6 +281,29 @@
   )
 )
 
+(define-public (renew-credential 
+  (credential-id (buff 32))
+  (extension-period uint))
+  (match (map-get? credentials { credential-id: credential-id })
+    credential-data
+    (begin
+      (asserts! (is-eq tx-sender (get issuer credential-data)) ERR_UNAUTHORIZED)
+      (asserts! (not (get is-revoked credential-data)) ERR_INVALID_CREDENTIAL)
+      (map-set credentials
+        { credential-id: credential-id }
+        (merge credential-data { 
+          expires-at: (+ (if (> (get expires-at credential-data) stacks-block-height) 
+                             (get expires-at credential-data) 
+                             stacks-block-height) 
+                          extension-period) 
+        })
+      )
+      (ok true)
+    )
+    ERR_NOT_FOUND
+  )
+)
+
 (define-public (create-age-proof 
   (credential-id (buff 32))
   (min-age uint)
